@@ -19,6 +19,8 @@ public class ConnectionContext {
     public NvConnectionListener connListener;
     public SecretKey riKey;
     public int riKeyId;
+    public String connectionAttemptId;
+    public boolean connectionLifecycleSupported;
     
     // This is the version quad from the appversion tag of /serverinfo
     public String serverAppVersion;

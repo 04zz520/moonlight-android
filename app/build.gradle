@@ -14,8 +14,8 @@ android {
         minSdk 21
         targetSdk 34
 
-        versionName "26.12.10"
-        versionCode = 501
+        versionName providers.gradleProperty('customVersionName').getOrElse('26.12.10-flydigi.1')
+        versionCode = providers.gradleProperty('customVersionCode').getOrElse('514').toInteger()
         buildConfigField "int", "AXI_CODE", "35"
         buildConfigField "boolean", "HAS_KISHI_HAPTICS", gradle.ext.hasKishiHaptics.toString()
         buildConfigField "boolean", "HAS_STEREO3D_AI", gradle.ext.hasStereo3dAi.toString()
@@ -94,6 +94,19 @@ android {
         }
     }
 
+    signingConfigs {
+        flydigi {
+            // Never commit the persistent signing key. CI provides it from Secrets.
+            def signingPath = System.getenv('STREAM_SIGNING_STORE')
+            if (signingPath) {
+                storeFile file(signingPath)
+                storePassword System.getenv('STREAM_SIGNING_STORE_PASSWORD')
+                keyAlias System.getenv('STREAM_SIGNING_ALIAS')
+                keyPassword System.getenv('STREAM_SIGNING_KEY_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix ".debug"
@@ -150,6 +163,17 @@ android {
         }
     }
 
+    buildTypes {
+        flydigi {
+            initWith release
+            applicationIdSuffix ".flydigi"
+            resValue "string", "app_label", "月光·阿西西（飞智版）"
+            resValue "string", "app_label_root", "月光·阿西西（飞智 Root 版）"
+            if (System.getenv('STREAM_SIGNING_STORE')) signingConfig signingConfigs.flydigi
+            matchingFallbacks = ['release']
+        }
+    }
+
     externalNativeBuild {
         ndkBuild {
             path "src/main/jni/Android.mk"
@@ -186,3 +210,5 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'net.sf.kxml:kxml2:2.3.0'
 }
+
+apply from: rootProject.file('dev/zui-pc-mode-config.gradle')

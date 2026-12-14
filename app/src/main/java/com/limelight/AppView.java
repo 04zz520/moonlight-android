@@ -931,8 +931,12 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
                                     long id) {
                 AppObject app = (AppObject) appGridAdapter.getItem(pos);
 
-                // Only open the context menu if something is running, otherwise start it
-                if (lastRunningAppId != 0&&!pref.passAppMenu) {
+                // A tap on the running app is a reconnect request. Keep the
+                // action menu for switching apps; long-press still opens it
+                // for the current app. This also avoids a stale "Resume"
+                // page while the host finishes cleaning up a canceled launch.
+                if (lastRunningAppId != 0 && lastRunningAppId != app.app.getAppId()
+                        && !pref.passAppMenu) {
                     showApplicationActions(listView, arg1, pos, app);
                 } else {
                     startApplication(app.app);

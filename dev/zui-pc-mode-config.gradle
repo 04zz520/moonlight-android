@@ -1,0 +1,72 @@
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+
+// ZUI 17 reports entering or leaving PC mode as configuration bit 0x80000000.
+// AAPT deliberately rejects private configChanges flags in source XML, so patch
+// the already-linked binary manifest before resource optimization and signing.
+// The two base values below are the app's declared masks with and without locale.
+def zuiProcessedResources = layout.buildDirectory.file(
+        'intermediates/processed_res/nonRootFlydigi/processNonRootFlydigiResources/out/resources-nonRootFlydigi.ap_')
+
+def patchZuiPcModeConfigChanges = tasks.register('patchZuiPcModeConfigChanges') {
+    dependsOn('processNonRootFlydigiResources')
+    outputs.upToDateWhen { false }
+
+    doLast {
+        File archive = zuiProcessedResources.get().asFile
+        if (!archive.isFile()) {
+            throw new GradleException("Linked resource archive is missing: ${archive}")
+        }
+
+        def zipUri = URI.create('jar:' + archive.toURI())
+        FileSystems.newFileSystem(zipUri, Collections.emptyMap()).withCloseable { zipFs ->
+            def manifestPath = zipFs.getPath('/AndroidManifest.xml')
+            byte[] manifest = Files.readAllBytes(manifestPath)
+            int recognizedMasks = 0
+            int changedMasks = 0
+
+            for (int i = 0; i <= manifest.length - 4; i++) {
+                long value = (manifest[i] & 0xffL)
+                        | ((manifest[i + 1] & 0xffL) << 8)
+                        | ((manifest[i + 2] & 0xffL) << 16)
+                        | ((manifest[i + 3] & 0xffL) << 24)
+
+                if (value == 0x40007ffbL || value == 0x40007fffL) {
+                    manifest[i + 3] = (byte) ((manifest[i + 3] & 0xff) | 0x80)
+                    recognizedMasks++
+                    changedMasks++
+                    i += 3
+                }
+                else if (value == 0xc0007ffbL || value == 0xc0007fffL) {
+                    recognizedMasks++
+                    i += 3
+                }
+            }
+
+            // There are seven activities with explicit configChanges in this app.
+            // Fail closed if the merged manifest layout changes instead of silently
+            // producing an APK that relaunches during PC-mode transitions.
+            if (recognizedMasks != 7) {
+                throw new GradleException(
+                        "Expected 7 Moonlight configChanges masks, found ${recognizedMasks}")
+            }
+
+            if (changedMasks > 0) {
+                Files.write(manifestPath, manifest,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                        StandardOpenOption.WRITE)
+            }
+            logger.lifecycle(
+                    "ZUI PC-mode manifest compatibility: ${recognizedMasks} masks verified, " +
+                            "${changedMasks} patched")
+        }
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name == 'optimizeNonRootFlydigiResources'
+            || task.name == 'packageNonRootFlydigi') {
+        task.dependsOn(patchZuiPcModeConfigChanges)
+    }
+}

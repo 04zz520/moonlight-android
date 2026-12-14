@@ -609,4 +609,9 @@
     <string name="remote_play_unlink_confirm">Remove this device’s saved Remote Play binding? Its LAN pairing stays available.</string>
     <string name="remote_play_rebind">Bind again</string>
     <string name="remote_play_wrong_host">This invitation belongs to another host.</string>
+    <string name="stream_session_channel_name">Active streaming session</string>
+    <string name="stream_session_channel_description">Keeps the current stream connected while Moonlight is in the background</string>
+    <string name="stream_session_notification_title">Streaming session active</string>
+    <string name="stream_session_notification_text">Tap to return. Removing Moonlight from recent apps will end the host session.</string>
+    <string name="stream_session_notification_quit">End stream</string>
 </resources>

@@ -195,6 +195,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private static final int HDR_METADATA_MASTERING_PEAK_REQUIRED_LENGTH = 18;
     public static Game instance;
 
+    private long streamServiceId;
+
+    public static void closeForRemovedTask(long id) {
+        Game game = instance;
+        if (game == null || game.streamServiceId != id) {
+            return;
+        }
+        game.runOnUiThread(() -> {
+            game.displayedFailureDialog = true;
+            game.isQuitSteamingFlag = false;
+            game.stopConnection();
+            game.finishAndRemoveTask();
+        });
+    }
+
     public static boolean resumeBackgroundStreamIfPresent(Activity launcherActivity) {
         Game game = instance;
         if (game == null || game.activityResumed || game.isFinishing() ||
@@ -574,6 +589,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 this,
                 () -> {
                     if (!usbPermissionPromptVisible) {
+                        if (conn != null) conn.requestStop();
                         finish();
                     }
                 },
@@ -1725,6 +1741,27 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
         super.onConfigurationChanged(newConfig);
 
+        // Lenovo PC mode changes the logical display density when a keyboard is attached.
+        // We handle density and color-mode changes in-place (see AndroidManifest.xml) so the
+        // Activity and its live NvConnection are not torn down and rebuilt mid-stream.
+        logSessionInfo("DISPLAY", String.format(Locale.US,
+                "系统显示配置已原地更新：%d dpi, %dx%d dp, smallest=%d dp, keyboard=%d, hidden=%d, uiMode=0x%x, colorMode=0x%x",
+                newConfig.densityDpi,
+                newConfig.screenWidthDp,
+                newConfig.screenHeightDp,
+                newConfig.smallestScreenWidthDp,
+                newConfig.keyboard,
+                newConfig.hardKeyboardHidden,
+                newConfig.uiMode,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? newConfig.colorMode : 0));
+
+        if (streamView != null) {
+            streamView.requestLayout();
+        }
+        if (fsrView != null) {
+            fsrView.requestLayout();
+        }
+
 
         // Set requested orientation for possible new screen size
         setPreferredOrientationForCurrentDisplay();
@@ -1950,6 +1987,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             setVideoZoomInputSuppressed(!hasFocus);
         }
         if (hasFocus) {
+            if (connected && !streamSessionBackgrounded && audioRenderer != null) {
+                audioRenderer.refreshAudioFocus();
+            }
             scheduleBackgroundInputRestore();
             revealDsTouchpadAndScheduleAutoHide();
         }
@@ -2275,7 +2315,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onDestroy() {
+        if (conn != null) conn.requestStop();
         closeFileTransferQueue();
+        if (nativeScaleDialog != null) nativeScaleDialog.close();
         logSessionInfo("LIFECYCLE", "串流页面正在销毁");
         backgroundReconnectHandler.removeCallbacksAndMessages(null);
         sessionTelemetryHandler.removeCallbacksAndMessages(null);
@@ -2384,6 +2426,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        if (connected && streamServiceId == 0) {
+            streamServiceId = StreamSessionService.start(this, getIntent());
+        }
         revealDsTouchpadAndScheduleAutoHide();
 
         if (virtualMouseOverlay != null) {
@@ -2499,13 +2544,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (conn != null) {
             int videoFormat = decoderRenderer.getActiveVideoFormat();
 
+            StreamSessionService.detach(this, streamServiceId);
             displayedFailureDialog = true;
             if (tailcatSession) {
                 finishRemotePlay();
             } else {
                 stopConnection();
                 if (isQuitSteamingFlag) {
-                    new Handler(Looper.getMainLooper()).postDelayed(this::quitSteaming, 200);
+                    quitSteaming();
                 }
             }
             if (prefConfig.enableLatencyToast) {
@@ -4223,12 +4269,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void stageStarting(final String stage) {
+        if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
         logSessionInfo("CONNECT", "开始阶段: " + stage);
         streamLoadingController.onStageStarting(stage);
     }
 
     @Override
     public void stageComplete(String stage) {
+        if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
         logSessionInfo("CONNECT", "完成阶段: " + stage);
     }
 
@@ -4273,6 +4321,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         releaseBackgroundStreamWakeLock();
 
         if (connecting || connected) {
+            if (conn != null) conn.requestStop();
             logSessionInfo("CONNECT", "请求停止串流连接");
             connecting = connected = false;
             closeFileTransferQueue();
@@ -4322,6 +4371,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void stageFailed(final String stage, final int portFlags, final int errorCode) {
+        if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
         logSessionWarn("CONNECT", "连接阶段失败: " + stage + ", error=" + errorCode
                 + (portFlags != 0 ? ", ports=" + portFlags : ""));
 
@@ -4342,6 +4392,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
                 if (!displayedFailureDialog) {
                     displayedFailureDialog = true;
                     LimeLog.severe(stage + " failed: " + errorCode);
@@ -4370,6 +4421,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionTerminated(final int errorCode) {
+        if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
         if (errorCode == MoonBridge.ML_ERROR_GRACEFUL_TERMINATION) {
             logSessionInfo("CONNECT", "连接正常结束, code=" + errorCode);
         }
@@ -4401,6 +4453,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
                 // Let the display go to sleep now
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -4522,6 +4575,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionStarted() {
+        if (isFinishing() || isDestroyed() || conn == null || conn.isStopRequested()) return;
         if (!tailcatSession) {
             InetAddress peer = StreamNetworkPath.decodeEndpoint(MoonBridge.getStreamPeerAddress());
             ordinaryNetworkAddress = peer == null ? streamHost : peer.getHostAddress();
@@ -4565,8 +4619,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (isFinishing() || isDestroyed() || conn == null || conn.isStopRequested()) return;
                 connected = true;
                 connecting = false;
+                streamServiceId = StreamSessionService.start(Game.this, getIntent());
                 if (usbDriverBinder != null) {
                     usbDriverBinder.configureUsbIp(prefConfig.usbIpMode ? getIntent().getStringExtra(EXTRA_HOST) : null, conn != null ? conn.getUsbIpImportHost() : null, conn != null ? conn.getUsbIpTlsToken() : null);
                     usbDriverBinder.setUsbIpSessionActive(true);
@@ -4596,6 +4652,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 h.postDelayed(new Runnable() {
                     @Override
                     public void run() {
+                        if (!connected || streamSessionBackgrounded || isFinishing() || isDestroyed()) return;
                         setInputGrabState(true);
                     }
                 }, 500);
@@ -4624,9 +4681,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void displayMessage(final String message) {
+        if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (isFinishing() || isDestroyed() || (conn != null && conn.isStopRequested())) return;
                 Toast.makeText(Game.this, message, Toast.LENGTH_LONG).show();
             }
         });
@@ -4840,7 +4899,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             return;
         }
         if (!attemptedConnection) {
+            if (conn == null || conn.isStopRequested() || isFinishing()) return;
             attemptedConnection = true;
+            connecting = true;
             Surface initialRenderTarget = prepareVulkanRenderTargetIfEnabled(holder.getSurface());
             logSessionInfo("CONNECT", "渲染表面就绪，开始连接；渲染路径=" + buildRenderPipelineText());
 
@@ -4941,7 +5002,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Let the decoder know immediately that the surface is gone
             decoderRenderer.prepareForStop();
 
-            if (connected) {
+            if (connecting || connected) {
                 stopConnection();
             }
         }
@@ -5023,6 +5084,28 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     public void mouseHScroll(byte amount) {
         conn.sendMouseHScroll(amount);
+    }
+
+    private com.limelight.ui.NativeScaleDialog nativeScaleDialog;
+
+    public void bindHostScalePage(android.view.View view) {
+        if (nativeScaleDialog != null) nativeScaleDialog.bind(view);
+    }
+
+    public void unbindHostScalePage(android.view.View view) {
+        if (nativeScaleDialog != null) nativeScaleDialog.unbind(view);
+    }
+
+    public void showHostScaleDialog() {
+        if (!connected || conn == null) return;
+        if (nativeScaleDialog == null) {
+            final NvConnection scaleConnection = conn;
+            nativeScaleDialog = new com.limelight.ui.NativeScaleDialog(this, (device, value) -> {
+                if (!connected || conn != scaleConnection) throw new java.io.IOException("串流已断开，未发送新的缩放指令");
+                return scaleConnection.displayScale(device, value);
+            });
+        }
+        nativeScaleDialog.show();
     }
 
     public void mouseHighResScroll(boolean up){
@@ -5673,6 +5756,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     public void onBackPressed() {
         if (streamLoadingController != null && streamLoadingController.isVisible()) {
             if (!usbPermissionPromptVisible) {
+                if (conn != null) conn.requestStop();
                 finish();
             }
             return;
@@ -7296,11 +7380,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void startConnectionIfReady() {
-        if (!glesRenderingEnabled || attemptedConnection || conn == null || !fsrInputSurfaceReady || !fsrDisplaySurfaceCreated) {
+        if (!glesRenderingEnabled || attemptedConnection || conn == null || isFinishing() ||
+                conn.isStopRequested() || !fsrInputSurfaceReady || !fsrDisplaySurfaceCreated) {
             return;
         }
 
         attemptedConnection = true;
+        connecting = true;
         logSessionInfo("CONNECT", "渲染表面就绪，开始连接；渲染路径="
                 + (fsrEnabled ? "FSR/GLES" : "GLES直通")
                 + (stereo3dEnabled

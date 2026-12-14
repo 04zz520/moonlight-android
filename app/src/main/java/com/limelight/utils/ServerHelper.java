@@ -1,6 +1,8 @@
 package com.limelight.utils;
 
 import android.app.Activity;
+import android.content.Context;
+import com.limelight.nvstream.QuitTracker;
 import android.content.Intent;
 import android.widget.Toast;
 
@@ -213,16 +215,27 @@ public class ServerHelper {
         }).start();
     }
 
-    public static void doQuit(final Activity parent,
-                              final StreamReqBean reqBean,
-                              final Runnable onComplete) {
-        doQuit(parent, reqBean, false, onComplete);
+    public static String quitHostKey(java.security.cert.X509Certificate cert, ComputerDetails.AddressTuple address) {
+        return cert != null ? java.util.Arrays.toString(cert.getPublicKey().getEncoded())
+                : address.address + ":" + address.port;
     }
 
-    public static void doQuit(final Activity parent,
+    public static void doQuit(final Context parent,
+                              final StreamReqBean reqBean,
+                              final Runnable onComplete) {
+        doQuit(parent, reqBean, true, onComplete);
+    }
+
+    public static void doQuit(final Context parent,
                               final StreamReqBean reqBean,
                               final boolean boundedRead,
                               final Runnable onComplete) {
+        final String key = quitHostKey(reqBean.getServerCert(), reqBean.getActiveAddress());
+        final QuitTracker.Ticket ticket = QuitTracker.begin(key);
+        if (ticket == null) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         Toast.makeText(parent, parent.getResources().getString(R.string.applist_quit_app) + " " + reqBean.getAppName() + "...", Toast.LENGTH_SHORT).show();
         new Thread(new Runnable() {
             @Override
@@ -254,13 +267,14 @@ public class ServerHelper {
                     message = e.getMessage();
                     e.printStackTrace();
                 } finally {
+                    QuitTracker.finish(key, ticket, null);
                     if (onComplete != null) {
                         onComplete.run();
                     }
                 }
 
                 final String toastMessage = message;
-                parent.runOnUiThread(new Runnable() {
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
                     @Override
                     public void run() {
                         Toast.makeText(parent, toastMessage, Toast.LENGTH_LONG).show();

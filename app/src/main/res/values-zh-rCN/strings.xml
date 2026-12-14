@@ -480,4 +480,9 @@
     <string name="remote_play_unlink_confirm">解除此设备保存的远程游玩绑定？局域网配对仍可使用。</string>
     <string name="remote_play_rebind">重新绑定</string>
     <string name="remote_play_wrong_host">此邀请不属于当前主机。</string>
+    <string name="stream_session_channel_name">正在串流</string>
+    <string name="stream_session_channel_description">Moonlight 退到后台时保持当前串流连接</string>
+    <string name="stream_session_notification_title">串流连接正在保持</string>
+    <string name="stream_session_notification_text">点按返回串流；从最近任务划掉 Moonlight 将退出主机会话</string>
+    <string name="stream_session_notification_quit">退出串流</string>
 </resources>

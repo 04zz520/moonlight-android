@@ -3,6 +3,7 @@ package com.limelight.binding.audio;
 import android.content.Context;
 import android.content.Intent;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
@@ -18,12 +19,39 @@ import com.limelight.nvstream.jni.MoonBridge;
 public class AndroidAudioRenderer implements AudioRenderer {
 
     private final Context context;
+    private final AudioManager audioManager;
     private final boolean enableAudioFx;
     private final String audioHapticsOutputTarget;
     private final AudioHapticsController phoneAudioHapticsController;
     private final ControllerAudioHapticsController controllerAudioHapticsController;
+    private final Object audioTrackLock = new Object();
+
+    private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener =
+            focusChange -> {
+                switch (focusChange) {
+                    case AudioManager.AUDIOFOCUS_GAIN:
+                        audioFocusHeld = true;
+                        LimeLog.info("Audio focus gained");
+                        break;
+                    case AudioManager.AUDIOFOCUS_LOSS:
+                        audioFocusHeld = false;
+                        LimeLog.warning("Audio focus lost");
+                        break;
+                    case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                        LimeLog.info("Audio focus lost temporarily");
+                        break;
+                    case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                        LimeLog.info("Audio focus duck requested");
+                        break;
+                    default:
+                        LimeLog.info("Audio focus changed: " + focusChange);
+                        break;
+                }
+            };
 
     private AudioTrack track;
+    private AudioFocusRequest audioFocusRequest;
+    private volatile boolean audioFocusHeld;
     private volatile boolean backgrounded;
 
     public AndroidAudioRenderer(Context context, ControllerHandler controllerHandler, boolean enableAudioFx,
@@ -31,6 +59,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
                                 String audioHapticsVoiceFilterMode,
                                 String audioHapticsOutputTarget) {
         this.context = context;
+        this.audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         this.enableAudioFx = enableAudioFx;
         this.audioHapticsOutputTarget = audioHapticsOutputTarget;
         this.phoneAudioHapticsController = new AudioHapticsController(context,
@@ -41,9 +70,64 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 audioHapticsStrength, audioHapticsVoiceFilterMode);
     }
 
+    private void requestStreamingAudioFocus() {
+        if (audioManager == null || backgrounded || audioFocusHeld) {
+            return;
+        }
+
+        int result;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (audioFocusRequest == null) {
+                AudioAttributes focusAttributes = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build();
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(focusAttributes)
+                        .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                        .build();
+            }
+            result = audioManager.requestAudioFocus(audioFocusRequest);
+        }
+        else {
+            result = audioManager.requestAudioFocus(audioFocusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN);
+        }
+
+        audioFocusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        if (audioFocusHeld) {
+            LimeLog.info("Audio focus request granted");
+        }
+        else {
+            // Audio playback can still work if a vendor ROM rejects focus. Do not fail the stream.
+            LimeLog.warning("Audio focus request was not granted: " + result);
+        }
+    }
+
+    private void abandonStreamingAudioFocus() {
+        if (audioManager == null || !audioFocusHeld) {
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+        }
+        else {
+            audioManager.abandonAudioFocus(audioFocusChangeListener);
+        }
+        audioFocusHeld = false;
+        LimeLog.info("Audio focus abandoned");
+    }
+
     private AudioTrack createAudioTrack(int channelConfig, int sampleRate, int bufferSize, boolean lowLatency) {
         AudioAttributes.Builder attributesBuilder = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_GAME);
+                // ZUI applies a substantially quieter volume curve to USAGE_GAME than
+                // to normal media playback.  The stream carries all host audio (games,
+                // music, video, and voice), so use the media curve while retaining the
+                // explicit low-latency AudioTrack performance mode below.
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC);
         AudioFormat format = new AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(sampleRate)
@@ -177,8 +261,10 @@ public class AndroidAudioRenderer implements AudioRenderer {
             }
 
             try {
-                track = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
-                track.play();
+                synchronized (audioTrackLock) {
+                    track = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
+                    track.play();
+                }
 
                 // Successfully created working AudioTrack. We're done here.
                 LimeLog.info("Audio track configuration: "+bufferSize+" "+lowLatency);
@@ -187,9 +273,11 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 // Try to release the AudioTrack if we got far enough
                 e.printStackTrace();
                 try {
-                    if (track != null) {
-                        track.release();
-                        track = null;
+                    synchronized (audioTrackLock) {
+                        if (track != null) {
+                            track.release();
+                            track = null;
+                        }
                     }
                 } catch (Exception ignored) {}
             }
@@ -205,27 +293,32 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void playDecodedAudio(short[] audioData) {
-        if (backgrounded) {
-            return;
-        }
+        synchronized (audioTrackLock) {
+            if (backgrounded || track == null) {
+                return;
+            }
 
-        phoneAudioHapticsController.onAudioFrame(audioData);
-        controllerAudioHapticsController.onAudioFrame(audioData);
-        if(PreferenceManager.getDefaultSharedPreferences(context).getBoolean("ax_audio_mute",false))return;
-        // Only queue up to 40 ms of pending audio data in addition to what AudioTrack is buffering for us.
-        if (MoonBridge.getPendingAudioDuration() < 40) {
-            // This will block until the write is completed. That can cause a backlog
-            // of pending audio data, so we do the above check to be able to bound
-            // latency at 40 ms in that situation.
-            track.write(audioData, 0, audioData.length);
-        }
-        else {
-            LimeLog.info("Too much pending audio data: " + MoonBridge.getPendingAudioDuration() +" ms");
+            phoneAudioHapticsController.onAudioFrame(audioData);
+            controllerAudioHapticsController.onAudioFrame(audioData);
+            if (PreferenceManager.getDefaultSharedPreferences(context).getBoolean("ax_audio_mute", false)) {
+                return;
+            }
+            // Only queue up to 40 ms of pending audio data in addition to what AudioTrack is buffering for us.
+            if (MoonBridge.getPendingAudioDuration() < 40) {
+                // This will block until the write is completed. That can cause a backlog
+                // of pending audio data, so we do the above check to be able to bound
+                // latency at 40 ms in that situation.
+                track.write(audioData, 0, audioData.length);
+            }
+            else {
+                LimeLog.info("Too much pending audio data: " + MoonBridge.getPendingAudioDuration() + " ms");
+            }
         }
     }
 
     @Override
     public void start() {
+        requestStreamingAudioFocus();
         if (enableAudioFx) {
             // Open an audio effect control session to allow equalizers to apply audio effects
             Intent i = new Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
@@ -238,6 +331,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void stop() {
+        abandonStreamingAudioFocus();
         phoneAudioHapticsController.stop();
         controllerAudioHapticsController.stop();
         if (enableAudioFx) {
@@ -251,17 +345,53 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void cleanup() {
+        abandonStreamingAudioFocus();
         phoneAudioHapticsController.stop();
         controllerAudioHapticsController.stop();
-        // Immediately drop all pending data
-        track.pause();
-        track.flush();
-
-        track.release();
+        synchronized (audioTrackLock) {
+            if (track != null) {
+                // Immediately drop all pending data
+                track.pause();
+                track.flush();
+                track.release();
+                track = null;
+            }
+        }
     }
 
     public void setBackgrounded(boolean backgrounded) {
-        this.backgrounded = backgrounded;
+        synchronized (audioTrackLock) {
+            if (this.backgrounded == backgrounded) {
+                return;
+            }
+
+            this.backgrounded = backgrounded;
+            if (track != null) {
+                if (backgrounded) {
+                    // Do not leave an empty AudioTrack running while the retained network
+                    // session is in the background. Some vendor ROMs classify that as
+                    // unauthorized background playback and keep it attenuated on resume.
+                    track.pause();
+                    track.flush();
+                }
+                else {
+                    // Resume from a clean queue so stale underrun state cannot strand audio.
+                    track.flush();
+                    track.play();
+                }
+            }
+        }
+
+        if (backgrounded) {
+            abandonStreamingAudioFocus();
+        }
+        else {
+            requestStreamingAudioFocus();
+        }
+    }
+
+    public void refreshAudioFocus() {
+        requestStreamingAudioFocus();
     }
 
     public void updateAudioHapticsSettings(boolean enabled, int strengthPercent,

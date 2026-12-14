@@ -245,6 +245,20 @@
                 android:text="帧率"
                 android:textSize="11dp" />
 
+            <Button
+                android:id="@+id/bt_host_scale"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/ic_game_menu_btn_selector"
+                android:drawableLeft="@drawable/ic_host_scale"
+                android:drawableRight="@drawable/ic_axi_arrow"
+                android:drawablePadding="4dp"
+                android:gravity="left|center_vertical"
+                android:padding="10dp"
+                android:text="@string/host_scale_title"
+                android:textSize="11dp" />
+
             <LinearLayout
                 android:layout_marginTop="10dp"
                 android:layout_marginLeft="5dp"
